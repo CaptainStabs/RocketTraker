@@ -114,7 +114,12 @@ class trackSettings:
     goforSlew = False
     slewCompleted = False
     cancelLaunch = False
-    
+    # Template the user clicked on (Features mode). Never modified by learning;
+    # used to stop template drift and to re-acquire after a lost lock.
+    anchorroi = None
+    # Last Features-mode match score (TM_CCOEFF_NORMED, -1..1), for display/debugging.
+    matchscore = 0.0
+
 class KalmanFilter:
 
     kf = cv2.KalmanFilter(4, 2)
@@ -130,7 +135,25 @@ class KalmanFilter:
             return predicted
 
 class videotrak:
-    
+    # Features-mode tuning. Scores are cv2.TM_CCOEFF_NORMED (1.0 = perfect match).
+    SEARCH_RADIUS = 60       # pixels searched around the last position in each direction
+    FOUND_SCORE = 0.6        # at or above this the target counts as found
+    LEARN_SCORE = 0.85       # only matches at least this good update the template
+    LEARN_RATE = 0.03        # fraction of the new patch blended into the template
+    ANCHOR_MIN_SCORE = 0.5   # stop learning if the template drifts this far from the original
+
+    def _match(region, template):
+        '''Best TM_CCOEFF_NORMED score and its location of template inside region.'''
+        if (region.shape[0] < template.shape[0] or region.shape[1] < template.shape[1]
+                or template.size == 0 or float(np.std(template)) < 1e-3):
+            # Too small to search, or a perfectly flat template (score is undefined)
+            return 0.0, (0, 0)
+        result = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+        _, maxval, _, maxloc = cv2.minMaxLoc(result)
+        if not np.isfinite(maxval):
+            maxval = 0.0
+        return float(maxval), maxloc
+
     def get_x_y(img, roibox, imageroi):
         with _cv2_lock:
             return videotrak._get_x_y_impl(img, roibox, imageroi)
@@ -143,65 +166,48 @@ class videotrak:
         #remember how big the total image and ROI are 
         origheight, origwidth = img.shape[:2]
         roiheight, roiwidth = imageroi.shape[:2]
-        #Set up the end of the maximum search time
-        searchend = time.time() + 0.2
-        finalroidiff = float('inf')
-        difflowered = False
-        keepgoing = True
         #pull the latest searchx and searchy coordinates from the last known position
         searchx1 = roibox[0][0]
         searchy1 = roibox[0][1]
         if trackSettings.trackingtype == 'Features':
-            while keepgoing is True:
-                for ycheck in range((searchy1-15),(searchy1+15)):
-                    if time.time() > searchend:
-                        break
-                    for xcheck in range((searchx1-15),(searchx1+15)):
-                        #check and make sure the new position of the region of interest won't put us over the border of the window, correct back to the edge of border if it would, otherwise take the new roi coordinates
-                        if xcheck < 0: 
-                            xcheck = 0
-                        elif xcheck > (origwidth - roiwidth):
-                            xcheck = (origwidth - roiwidth)
-                        if ycheck < 0: 
-                            ycheck = 0
-                        elif ycheck > (origheight - roiheight):
-                            ycheck = (origheight - roiheight)
-            #set up the roi to search within the original image
-                        imagecomp = img[ycheck:int(ycheck+roiheight),xcheck:int(xcheck+roiwidth)]
-            #subtract the reference roi from the search area and get the difference of the arrays
-                        imagecompforsub = imagecomp.astype(np.int8)
-                        imageroiforsub = imageroi.astype(np.int8)
-                        imagediff = imagecompforsub - imageroiforsub
-                        imagediff = np.absolute(imagediff)
-                        imagediff = np.sum(imagediff)
-                        imagediff = (imagediff/(np.sum(imageroi)))*100
-            #if we dropped to a new minimum, save the new minimum diff and save the x and y coordinates we're at.  Set diff lowered flag to true
-                        if imagediff < finalroidiff:
-                            finalroidiff = imagediff
-                            searchx2 = xcheck
-                            searchy2 = ycheck
-                            difflowered = True
-            #check if we ran out of time
-                        if time.time() > searchend:
-                            break   
-            #back on the keep going loop, check if the diff lowered in the last search run.  If not, we found a local minimum and don't need to keep going.  If we did, start a new search around the new location
-                if difflowered is True:
-                    keepgoing = True
-                    difflowered = False
-                else:
-                    keepgoing = False
-                if time.time() > searchend:
-                    print('outtatime')
-                    break   
-            #print(finalroidiff)
-            #figure out if the difference from roi is low enough to be acceptable
-            if finalroidiff < 35:
-                # Avoid cv2.waitKey(1) here - not needed with Tkinter and can cause
-                # PyEval_RestoreThread: NULL tstate when used with other threads.
-                searchx1last = searchx2
-                searchy1last = searchy2
-                learnimg = img[searchy1last:(searchy1last+roiheight),searchx1last:(searchx1last+roiwidth)]
-                imageroi = (imageroi * 0.9) + (learnimg * 0.1)
+            # Search a window around the last position with normalized cross-correlation.
+            # Template and image must both be uint8 for cv2.matchTemplate; the learned
+            # template is kept as float32 so slow blending doesn't round away.
+            template = np.clip(imageroi, 0, 255).astype(np.uint8)
+            pad = videotrak.SEARCH_RADIUS
+            x0 = max(0, int(searchx1) - pad)
+            y0 = max(0, int(searchy1) - pad)
+            x1 = min(origwidth, int(searchx1) + roiwidth + pad)
+            y1 = min(origheight, int(searchy1) + roiheight + pad)
+            region = img[y0:y1, x0:x1]
+            score, loc = videotrak._match(region, template)
+            # If the learned template no longer matches, try the original one before giving up.
+            anchor = trackSettings.anchorroi
+            usedanchor = False
+            if (score < videotrak.FOUND_SCORE and anchor is not None
+                    and anchor.shape[:2] == (roiheight, roiwidth)):
+                anchorscore, anchorloc = videotrak._match(region, anchor)
+                if anchorscore >= videotrak.FOUND_SCORE and anchorscore > score:
+                    score, loc = anchorscore, anchorloc
+                    usedanchor = True
+            trackSettings.matchscore = score
+            if score >= videotrak.FOUND_SCORE:
+                searchx1last = x0 + loc[0]
+                searchy1last = y0 + loc[1]
+                if usedanchor:
+                    # Re-acquired with the original: drop whatever the learned template drifted to
+                    imageroi = anchor.astype(np.float32)
+                elif score >= videotrak.LEARN_SCORE:
+                    learnimg = img[searchy1last:(searchy1last+roiheight),searchx1last:(searchx1last+roiwidth)].astype(np.float32)
+                    rate = videotrak.LEARN_RATE
+                    candidate = imageroi.astype(np.float32) * (1.0 - rate) + learnimg * rate
+                    # Only accept the update while it still resembles what the user clicked on
+                    if anchor is None or anchor.shape[:2] != candidate.shape[:2]:
+                        imageroi = candidate
+                    else:
+                        anchorsim, _ = videotrak._match(np.clip(candidate, 0, 255).astype(np.uint8), anchor)
+                        if anchorsim >= videotrak.ANCHOR_MIN_SCORE:
+                            imageroi = candidate
                 roibox = [(searchx1last,searchy1last), ((searchx1last+roiwidth),(searchy1last+roiheight))]
                 trackSettings.foundtarget = True
             else:
@@ -324,6 +330,7 @@ class buttons:
         return(fullycorrectedRA, fullycorrectedDec)
     
     def __init__(self, master):
+        self.master = master
         trackSettings.screen_width = root.winfo_screenwidth()
         trackSettings.screen_height = root.winfo_screenheight()
         self.starmapsize = round(trackSettings.screen_height*0.6)
@@ -347,6 +354,7 @@ class buttons:
         self.new_msg = True
         
         self.collect_images = False
+        self._after_id = None
         self.topframe = Frame(master)
         master.winfo_toplevel().title("RocketTraker")
         self.topframe.pack(side=TOP)
@@ -1433,7 +1441,7 @@ class buttons:
             self.raslew = raslew
             self.decslew = decslew
             trackSettings.goforSlew = True
-            self.ASCOMSlewThread = threading.Thread(target=self.ASCOMSlew)
+            self.ASCOMSlewThread = threading.Thread(target=self.ASCOMSlew, daemon=True)
             self.ASCOMSlewThread.start()
             #self.tel.SlewToCoordinates((math.degrees(raslew)/15),math.degrees(decslew))
             
@@ -1445,7 +1453,7 @@ class buttons:
         if trackSettings.renderStarMap is False:
             trackSettings.renderStarMap = True
             self.renderMapButton.configure(text='Pause All Sky View')
-            self.renderMapThread = threading.Thread(target=self.render_starMap)
+            self.renderMapThread = threading.Thread(target=self.render_starMap, daemon=True)
             self.renderMapThread.start()
         else:
             self.renderMapButton.configure(text='Render All Sky View')
@@ -1553,7 +1561,7 @@ class buttons:
                 self.host = socket.gethostbyname(self.entryIP.get())
                 self.remotejoystick.connect((self.host, 3933))
                 trackSettings.joystickconnected = True
-                self.get_remote_joy_data = threading.Thread(target=self.get_joy)
+                self.get_remote_joy_data = threading.Thread(target=self.get_joy, daemon=True)
                 self.get_remote_joy_data.start()
                 self.remotejoyButton.configure(text="Remote Joystick Connected")
             except Exception as e:
@@ -1619,7 +1627,7 @@ class buttons:
                 self.host = socket.gethostbyname(self.entryIP.get())
                 self.remotejoystick.connect((self.host, 3933))
                 trackSettings.joystickconnected = True
-                self.get_remote_joy_data = threading.Thread(target=self.get_joy)
+                self.get_remote_joy_data = threading.Thread(target=self.get_joy, daemon=True)
                 self.get_remote_joy_data.start()
                 
     def chup(self, event):
@@ -1659,6 +1667,12 @@ class buttons:
         trackSettings.rotate = 180
         
     def exitProg(self):
+        if getattr(self, '_after_id', None) is not None:
+            try:
+                self.master.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
         config = open('rocketconfig.txt','w')
         config.write(str(trackSettings.telescopetype)+'\n')
         config.write(str(self.entryCom.get()) + '\n')
@@ -1694,9 +1708,17 @@ class buttons:
         config.write(str(trackSettings.aggression) + '\n')
         config.write(str(trackSettings.screenshrink) + '\n')
         config.close()
-        if self.recordvideo.get() == 1:
+        if getattr(self, 'cap', None) is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+        cv2.destroyAllWindows()
+        if getattr(self, 'recordvideo', None) and self.recordvideo.get() == 1:
             self.out.release()
-        sys.exit()
+        self.master.quit()
+        self.master.destroy()
+        sys.exit(0)
     
     def start_spiral_search(self):
         if trackSettings.spiralSearch is False:
@@ -1732,9 +1754,9 @@ class buttons:
             else:
                 if trackSettings.joystickconnected is False:
                     self.joysticks[0].init()
-                self.simcalc = threading.Thread(target=self.run_sim)
+                self.simcalc = threading.Thread(target=self.run_sim, daemon=True)
                 self.simcalc.start()
-                self.simthread = threading.Thread(target=self.simulate_launch)
+                self.simthread = threading.Thread(target=self.simulate_launch, daemon=True)
                 self.simulateButton.configure(text='Stop Simulation')
                 self.simthread.start()
             
@@ -1755,9 +1777,9 @@ class buttons:
             else:
                 if trackSettings.joystickconnected is False:
                     self.joysticks[0].init()
-                self.simcalc = threading.Thread(target=self.simulate_launch)
+                self.simcalc = threading.Thread(target=self.simulate_launch, daemon=True)
                 self.simcalc.start()
-                self.launchthread = threading.Thread(target=self.run_launch)
+                self.launchthread = threading.Thread(target=self.run_launch, daemon=True)
                 self.launchButton.configure(text='Disarm Launch Tracking')
                 self.launchthread.start()
         elif trackSettings.fileSelected is False:
@@ -1783,7 +1805,9 @@ class buttons:
             hours = countdown // 3600
             minutes = (countdown % 3600) // 60
             seconds = countdown % 60
+            # Before launch always show t- (time to launch). "Rising in" only shows after t=0 in the Horizon waiting loop.
             self.countdowntext.set(str('t- '+str(math.trunc(hours))+' hours '+str(math.trunc(minutes))+' minutes '+str(math.trunc(seconds))+' seconds'))
+
             time.sleep(0.01)
             self.altrateout = 0.0 
             self.azrateout = 0.0
@@ -1827,7 +1851,7 @@ class buttons:
             #We're using the computer clock, so check t0 time one more time from text entry box and use that, but if it's been corrupted use the original t0 time
             try:
                 finalt0 = self.entryNET.get()
-                finalt0 = datetime.datetime.strptime(self.t0, '%Y-%m-%dT%H:%M:%SZ')
+                finalt0 = datetime.datetime.strptime(finalt0, '%Y-%m-%dT%H:%M:%SZ')
             except:
                 finalt0 = self.t0
             initialtime = finalt0
@@ -1877,7 +1901,7 @@ class buttons:
                         self.raslew = raslew
                         self.decslew = decslew
                         trackSettings.goforSlew = True
-                        self.ASCOMSlewThread = threading.Thread(target=self.ASCOMSlew)
+                        self.ASCOMSlewThread = threading.Thread(target=self.ASCOMSlew, daemon=True)
                         self.ASCOMSlewThread.start()
                         #self.tel.SlewToCoordinates((math.degrees(raslew)/15),math.degrees(decslew))
                         while trackSettings.slewCompleted is False:
@@ -2003,7 +2027,7 @@ class buttons:
                             trackSettings.feedingdata = False
                             self.launchButton.configure(text='Arm Launch Tracking')
                             trackSettings.joytracking = True
-                            self.trackthread = threading.Thread(target=self.track)
+                            self.trackthread = threading.Thread(target=self.track, daemon=True)
                             self.startButton4.configure(text='Stop Joystick Tracking')
                             self.trackthread.start()
                         if math.isinf(altrate) or math.isinf(azrate):
@@ -2015,11 +2039,17 @@ class buttons:
                     except:
                         pass
                 else:
+                    # startgoingtime is the single source of truth: it is what the tracking
+                    # check above compares against, and it is updated on re-slew / button press.
                     timedelta = (startgoingtime - currenttime).total_seconds()
-                    hours = timedelta // 3600
-                    minutes = (timedelta % 3600) // 60
-                    seconds = timedelta % 60
-                    self.countdowntext.set(str('Rising in: '+str(math.trunc(hours))+' hours '+str(math.trunc(minutes))+' minutes '+str(math.trunc(seconds))+' seconds'))
+                    if timedelta > 0:
+                        hours = timedelta // 3600
+                        minutes = (timedelta % 3600) // 60
+                        seconds = timedelta % 60
+                        self.countdowntext.set(str('Rising in: '+str(math.trunc(hours))+' hours '+str(math.trunc(minutes))+' minutes '+str(math.trunc(seconds))+' seconds'))
+                    else:
+                        # Past rise time, should have transitioned to tracking - show 0 or transition message
+                        self.countdowntext.set(str('Rising in: 0 hours 0 minutes 0 seconds'))
                     if trackSettings.joystickconnected is False:
                         pygame.event.pump()
                         if self.joysticks[0].get_button(trackSettings.starttrackbutton) > 0:
@@ -2059,7 +2089,7 @@ class buttons:
                                 self.raslew = raslew
                                 self.decslew = decslew
                                 trackSettings.goforSlew = True
-                                self.ASCOMSlewThread = threading.Thread(target=self.ASCOMSlew)
+                                self.ASCOMSlewThread = threading.Thread(target=self.ASCOMSlew, daemon=True)
                                 self.ASCOMSlewThread.start()
                                 #self.tel.SlewToCoordinates((math.degrees(raslew)/15),math.degrees(decslew))
                                 while trackSettings.slewCompleted is False:
@@ -2209,7 +2239,7 @@ class buttons:
                         trackSettings.feedingdata = False
                         self.launchButton.configure(text='Arm Launch Tracking')
                         trackSettings.joytracking = True
-                        self.trackthread = threading.Thread(target=self.track)
+                        self.trackthread = threading.Thread(target=self.track, daemon=True)
                         self.startButton4.configure(text='Stop Joystick Tracking')
                         self.trackthread.start()
                     if math.isinf(altrate) or math.isinf(azrate):
@@ -2340,7 +2370,7 @@ class buttons:
                     trackSettings.feedingdata = False
                     self.launchButton.configure(text='Arm Launch Tracking')
                     trackSettings.joytracking = True
-                    self.trackthread = threading.Thread(target=self.track)
+                    self.trackthread = threading.Thread(target=self.track, daemon=True)
                     self.startButton4.configure(text='Stop Joystick Tracking')
                     self.trackthread.start()
                 if math.isinf(altrate) or math.isinf(azrate):
@@ -2421,7 +2451,7 @@ class buttons:
                 trackSettings.feedingdata = False
                 self.simulateButton.configure(text='Simulate Launch')
                 trackSettings.joytracking = True
-                self.trackthread = threading.Thread(target=self.track)
+                self.trackthread = threading.Thread(target=self.track, daemon=True)
                 self.startButton4.configure(text='Stop Joystick Tracking')
                 self.trackthread.start()
             if math.isinf(altrate) or math.isinf(azrate):
@@ -3393,7 +3423,7 @@ class buttons:
         elif len(self.joysticks) > 0 and trackSettings.joystickconnected is False:
             self.joysticks[0].init()
         if trackSettings.tracking is True and self.collect_images is True and trackSettings.joytracking is True:
-            self.trackthread = threading.Thread(target=self.track)
+            self.trackthread = threading.Thread(target=self.track, daemon=True)
             self.startButton4.configure(text='Stop Joystick Tracking')
             self.trackthread.start()
         
@@ -4483,7 +4513,7 @@ class buttons:
             self.cap = cv2.VideoCapture(int(self.entryCam.get()))
             self.displayimg = Label(self.topframe, bg="black")
             self.startButton.configure(text='Stop Camera')
-            imagethread = threading.Thread(target=self.prepare_img_for_tkinter)
+            imagethread = threading.Thread(target=self.prepare_img_for_tkinter, daemon=True)
             imagethread.start()
         else:
             self.cap.release()
@@ -4686,7 +4716,7 @@ class buttons:
         self.dec_s = (((abs(self.decdeg) - abs(self.dec_d))*60) - abs(self.dec_m))*60
     
     def start_calibration(self):
-        calibthread = threading.Thread(target=self.set_calibration)
+        calibthread = threading.Thread(target=self.set_calibration, daemon=True)
         calibthread.start()
     
     def set_calibration(self):
@@ -4997,6 +5027,8 @@ class buttons:
                 self.img = clahe.apply(self.img)
             self.imageroi = self.img[self.mousebox[0][1]:self.mousebox[1][1],self.mousebox[0][0]:self.mousebox[1][0]]
             #self.imageroi = cv2.cvtColor(self.imageroi, cv2.COLOR_BGR2GRAY)
+            # Keep an untouched copy of what was clicked so learning can't drift away from it
+            trackSettings.anchorroi = self.imageroi.copy()
             self.roibox = self.mousebox
             self.roiheight, self.roiwidth = self.imageroi.shape[:2]
             self.targetX = self.roibox[0][0]+(self.roiwidth/2)
@@ -5022,6 +5054,7 @@ class buttons:
     
     def right_click(self, event):
         trackSettings.objectfollow = False
+        trackSettings.anchorroi = None
         self.roibox = []
         self.roiboxlast = []
         self.imageroi = []
@@ -5116,7 +5149,7 @@ class buttons:
                     self.targetX = self.roibox[0][0]+(self.roiwidth/2)
                     self.targetY = self.roibox[0][1]+(self.roiheight/2)
 
-                    self.tracktkimg = PILImage.fromarray(self.imageroi)
+                    self.tracktkimg = PILImage.fromarray(np.clip(self.imageroi, 0, 255).astype(np.uint8))
                     self.tracktkimg = ImageTk.PhotoImage(image=self.tracktkimg)
                     self.trackimg.config(image=self.tracktkimg)
                     self.trackimg.img = self.tracktkimg
@@ -5140,7 +5173,7 @@ class buttons:
                 self.displayimg.config(image=self.tkimg)
                 self.displayimg.img = self.tkimg
                 self.displayimg.grid(row = 0, column = 0)
-            After = root.after(10,self.prepare_img_for_tkinter)
+            self._after_id = root.after(10, self.prepare_img_for_tkinter)
         else:
             print('Stopping Camera.')
             self.textbox.insert(END, str('Stopping Camera.\n'))
@@ -5149,4 +5182,5 @@ class buttons:
 After = None
 root = Tk()
 b = buttons(root)
+root.protocol("WM_DELETE_WINDOW", b.exitProg)
 root.mainloop()
