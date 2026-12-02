@@ -223,30 +223,24 @@ class videotrak:
             blurred = cv2.GaussianBlur(img, (5, 5), 0)
             blurred = blurred[searchy1:int(searchy1+roiheight),searchx1:int(searchx1+roiwidth)]
             thresh = cv2.threshold(blurred, float(trackSettings.minbright), 255, cv2.THRESH_BINARY)[1]
-            cnts = cv2.findContours(thresh.copy(), cv2.RETR_EXTERNAL,
-                cv2.CHAIN_APPROX_SIMPLE)
-            #cnts = cnts[0]
-            cX = []
-            cY = []
-            #for c in cnts:
-            M = cv2.moments(cnts[0])
-            try:
-                cX.append(int(M["m10"] / M["m00"]))
-                cY.append(int(M["m01"] / M["m00"]))
-                framestabilized = True
-                trackSettings.foundtarget = True
-            except:
-                print('unable to track this frame')
-                trackSettings.foundtarget = False
-            if len(cX) > 0:
-                cXdiff = (roiwidth/2) - cX[0]
-                cYdiff = (roiheight/2) - cY[0]
+            # Centroid of all above-threshold pixels in the box. (Under OpenCV 3 the old
+            # cv2.moments(findContours(...)[0]) call did exactly this, because [0] was the
+            # image; under OpenCV 4 [0] is the contour list and moments() raises.)
+            M = cv2.moments(thresh, binaryImage=True)
+            if M["m00"] > 0:
+                cX = int(M["m10"] / M["m00"])
+                cY = int(M["m01"] / M["m00"])
+                cXdiff = (roiwidth/2) - cX
+                cYdiff = (roiheight/2) - cY
                 searchx1 = int(searchx1 -cXdiff)
                 searchy1 = int(searchy1 -cYdiff)
-                if searchx1 < 0:
-                    searchx1 = 0
-                if searchy1 < 0:
-                    searchy1 = 0
+                # Keep the whole box inside the frame so the template never shrinks
+                searchx1 = min(max(searchx1, 0), max(origwidth - roiwidth, 0))
+                searchy1 = min(max(searchy1, 0), max(origheight - roiheight, 0))
+                trackSettings.foundtarget = True
+            else:
+                print('unable to track this frame')
+                trackSettings.foundtarget = False
             roibox = [(searchx1,searchy1), ((searchx1+roiwidth),(searchy1+roiheight))]
             imageroi = thresh.copy()
         return(roibox, imageroi)
