@@ -351,11 +351,16 @@ class buttons:
         self._after_id = None
         self.topframe = Frame(master)
         master.winfo_toplevel().title("RocketTraker")
-        self.topframe.pack(side=TOP)
         self.textframe = Frame(master)
         self.textframe.pack(side=BOTTOM)
         self.bottomframe = Frame(master)
         self.bottomframe.pack(side=BOTTOM)
+        # Pack the camera area last: when the window is short, pack takes space from
+        # the last-packed widget, so this way the buttons and log always keep theirs.
+        self.topframe.pack(side=TOP, fill=BOTH, expand=True)
+        self.topframe.grid_anchor('n')
+        # Scale of the on-screen camera picture vs the image tracking runs on (see fit_display_scale)
+        self.displayscale = 1.0
         self.menu = Menu(master)
         master.config(menu=self.menu)
         
@@ -5000,8 +5005,50 @@ class buttons:
         self.textbox.insert(END, str('Tracking box size: '+str(trackSettings.boxSize)+'\n'))
         self.textbox.see('end')
 
+    def screen_work_height(self):
+        '''Usable screen height (excluding the taskbar) in Tk's pixel units.'''
+        try:
+            import win32api
+            monitor = win32api.MonitorFromWindow(root.winfo_id(), 2)  # MONITOR_DEFAULTTONEAREST
+            work = win32api.GetMonitorInfo(monitor)['Work']
+            return work[3] - work[1]
+        except Exception:
+            return root.winfo_screenheight() - 48
+
+    def fit_display_scale(self, imgw, imgh):
+        '''Scale (at most 1) for the on-screen camera picture so it fits above the
+        buttons and log. Only the picture shown is scaled: tracking, calibration,
+        the crosshair and the centre point all stay in full image pixels, and
+        mouse_position maps clicks back.'''
+        if imgw <= 0 or imgh <= 0:
+            return 1.0
+        previewwidth = 0
+        try:
+            if self.trackimg.winfo_ismapped():
+                previewwidth = self.trackimg.winfo_width()
+        except (AttributeError, TclError):
+            pass
+        controls = self.bottomframe.winfo_reqheight() + self.textframe.winfo_reqheight()
+        # Never taller than the screen can show with the controls underneath
+        # (70 px allows for the title bar and menu bar).
+        scale = min(1.0, (self.screen_work_height() - controls - 70) / imgh,
+                    (root.winfo_screenwidth() - previewwidth) / imgw)
+        # Also fit the space actually left in the window (maximised or resized by hand)
+        availw = self.topframe.winfo_width() - previewwidth
+        availh = self.topframe.winfo_height()
+        if availw > 1 and availh > 1:
+            scale = min(scale, availw / imgw, availh / imgh)
+        return max(0.1, scale)
+
     def mouse_position(self, event):
-        trackSettings.mousecoords = (event.x, event.y)
+        # Convert from on-screen picture pixels to full image pixels
+        s = self.displayscale if self.displayscale > 0 else 1.0
+        x = int(event.x / s)
+        y = int(event.y / s)
+        if hasattr(self, 'width') and hasattr(self, 'height'):
+            x = min(max(x, 0), self.width - 1)
+            y = min(max(y, 0), self.height - 1)
+        trackSettings.mousecoords = (x, y)
     
     def left_click(self, event):
         if trackSettings.setcenter is True:
@@ -5162,6 +5209,10 @@ class buttons:
                         trackSettings.previousrecord = 0    
                 self.b,self.g,self.r = cv2.split(self.imgtk)
                 self.tkimg = cv2.merge((self.r,self.g,self.b))
+                # Shrink only what's shown so the buttons below stay on screen
+                self.displayscale = self.fit_display_scale(self.width, self.height)
+                if self.displayscale < 1.0:
+                    self.tkimg = cv2.resize(self.tkimg, (max(1, int(self.width*self.displayscale)), max(1, int(self.height*self.displayscale))), interpolation = cv2.INTER_AREA)
                 self.tkimg = PILImage.fromarray(self.tkimg)
                 self.tkimg = ImageTk.PhotoImage(image=self.tkimg)
                 self.displayimg.config(image=self.tkimg)
