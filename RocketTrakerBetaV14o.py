@@ -5041,10 +5041,21 @@ class buttons:
         return max(0.1, scale)
 
     def mouse_position(self, event):
-        # Convert from on-screen picture pixels to full image pixels
+        # Convert from on-screen picture pixels to full image pixels.
+        # event.x/y are relative to the label's outer edge, so remove its border first
+        # (otherwise every click lands ~2 px right/below the cursor), then undo the
+        # display scale and round to the nearest image pixel. With displayscale 1.0
+        # this is the plain pixel under the cursor.
+        border = 0
+        try:
+            border = int(self.displayimg.cget('borderwidth')) + int(self.displayimg.cget('highlightthickness'))
+        except (AttributeError, TclError, ValueError):
+            pass
         s = self.displayscale if self.displayscale > 0 else 1.0
-        x = int(event.x / s)
-        y = int(event.y / s)
+        x = int(round((event.x - border) / s))
+        y = int(round((event.y - border) / s))
+        # Keep inside the image: a click on the border would otherwise index past the
+        # edge (left_click reads self.img[y, x]) or wrap round with a negative index.
         if hasattr(self, 'width') and hasattr(self, 'height'):
             x = min(max(x, 0), self.width - 1)
             y = min(max(y, 0), self.height - 1)
