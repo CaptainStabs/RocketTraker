@@ -119,6 +119,9 @@ class trackSettings:
     anchorroi = None
     # Last Features-mode match score (TM_CCOEFF_NORMED, -1..1), for display/debugging.
     matchscore = 0.0
+    # Which camera tracking uses: 0 = piggyback (Camera Number), 1 = main (Main Camera Number).
+    # Set by clicking a target in that camera's viewer.
+    activecamera = 0
 
 class KalmanFilter:
 
@@ -630,6 +633,16 @@ class buttons:
         except:
             self.entryCam.insert(0, 0)
         self.entryCal.insert(0,trackSettings.calspeed)
+        # Second (main recording) camera. Both cameras are shown side by side; clicking
+        # a target in either viewer makes that camera the tracking camera.
+        self.cap2 = None
+        self.MainCameraLabel = Label(self.bottomframe, text='Main Camera Number')
+        self.MainCameraLabel.grid(row = 11, column = 0)
+        self.entryCam2 = Entry(self.bottomframe)
+        self.entryCam2.grid(row = 11, column = 1)
+        self.activeCameraLabel = Label(self.bottomframe, text='Tracking: Piggyback camera')
+        self.activeCameraLabel.grid(row = 11, column = 2, columnspan = 2)
+        self.load_camera_profiles()
         
         self.fileMenu = Menu(self.menu)
         self.menu.add_cascade(label='File', menu=self.fileMenu)
@@ -1666,12 +1679,32 @@ class buttons:
         trackSettings.rotate = 180
         
     def exitProg(self):
+        # Whatever goes wrong while saving or releasing, the window must still close:
+        # an error here used to abort the exit and leave the app running (hung).
+        try:
+            self.save_and_release()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            try:
+                self.master.quit()
+                self.master.destroy()
+            finally:
+                sys.exit(0)
+
+    def save_and_release(self):
+        self.collect_images = False   # stop the frame loop
         if getattr(self, '_after_id', None) is not None:
             try:
                 self.master.after_cancel(self._after_id)
             except Exception:
                 pass
             self._after_id = None
+        # Save both cameras' settings, then put the piggyback camera's back so
+        # rocketconfig.txt always describes the piggyback camera.
+        if hasattr(self, 'cameraprofiles'):
+            self.save_camera_profiles()
+            self.apply_profile(self.cameraprofiles[0])
         config = open('rocketconfig.txt','w')
         config.write(str(trackSettings.telescopetype)+'\n')
         config.write(str(self.entryCom.get()) + '\n')
@@ -1707,18 +1740,22 @@ class buttons:
         config.write(str(trackSettings.aggression) + '\n')
         config.write(str(trackSettings.screenshrink) + '\n')
         config.close()
-        if getattr(self, 'cap', None) is not None:
+        for capname in ('cap', 'cap2'):
+            if getattr(self, capname, None) is not None:
+                try:
+                    getattr(self, capname).release()
+                except Exception:
+                    pass
+        # Finish the recording only if one was actually started (the Record Video
+        # box can be ticked before any frame was written, so there is no self.out)
+        if trackSettings.previousrecord == 1 and getattr(self, 'out', None) is not None:
             try:
-                self.cap.release()
+                self.out.release()
             except Exception:
                 pass
+            trackSettings.previousrecord = 0
         cv2.destroyAllWindows()
-        if getattr(self, 'recordvideo', None) and self.recordvideo.get() == 1:
-            self.out.release()
-        self.master.quit()
-        self.master.destroy()
-        sys.exit(0)
-    
+
     def start_spiral_search(self):
         if trackSettings.spiralSearch is False:
             self.currentspiraldegree = 0
@@ -4503,6 +4540,124 @@ class buttons:
         trackSettings.telescopetype = 'Autostar'
         trackSettings.mounttype = 'AltAz'
     
+    # ---- Two-camera support -------------------------------------------------
+    # Settings that belong to a camera rather than to the whole setup. The active
+    # camera's values live in trackSettings (so calibration, Set Center Point and
+    # all the tracking maths work unchanged); the other camera's are kept here.
+    CAMERA_PROFILE_FIELDS = ('imagescale', 'mainviewX', 'mainviewY', 'crosshairX', 'crosshairY',
+                             'flip', 'rotate', 'trackingtype', 'minbright')
+    CAMERA_NAMES = ('Piggyback', 'Main')
+    CAMERA_PROFILE_FILE = 'cameraprofiles.json'
+
+    def capture_profile(self, calibrated):
+        p = {f: getattr(trackSettings, f) for f in self.CAMERA_PROFILE_FIELDS}
+        p['calibrated'] = bool(calibrated)
+        return p
+
+    def apply_profile(self, p):
+        for f in self.CAMERA_PROFILE_FIELDS:
+            if f in p:
+                setattr(trackSettings, f, p[f])
+
+    def load_camera_profiles(self):
+        '''Piggyback profile comes from rocketconfig.txt; both are refined by cameraprofiles.json.'''
+        piggy = self.capture_profile(calibrated=True)
+        main = dict(piggy, calibrated=False)   # until it is calibrated, assume nothing about it
+        maincam = ''
+        try:
+            with open(self.CAMERA_PROFILE_FILE, 'r') as f:
+                saved = json.load(f)
+            profiles = saved.get('profiles', [])
+            if len(profiles) > 0:
+                piggy.update(profiles[0])
+            if len(profiles) > 1:
+                main.update(profiles[1])
+            maincam = str(saved.get('main_camera_number', ''))
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print('Could not read ' + self.CAMERA_PROFILE_FILE + ': ' + str(e))
+        self.cameraprofiles = [piggy, main]
+        trackSettings.activecamera = 0
+        self.apply_profile(piggy)
+        self.entryCam2.delete(0, END)
+        self.entryCam2.insert(0, maincam)
+
+    def save_camera_profiles(self):
+        self.cameraprofiles[trackSettings.activecamera] = self.capture_profile(
+            self.cameraprofiles[trackSettings.activecamera].get('calibrated', False))
+        try:
+            with open(self.CAMERA_PROFILE_FILE, 'w') as f:
+                json.dump({'main_camera_number': self.entryCam2.get().strip(),
+                           'profiles': self.cameraprofiles}, f, indent=1)
+        except Exception as e:
+            print('Could not save ' + self.CAMERA_PROFILE_FILE + ': ' + str(e))
+
+    def mark_camera_calibrated(self):
+        '''Called when Camera Calibration finishes, for whichever camera is active.'''
+        self.cameraprofiles[trackSettings.activecamera]['calibrated'] = True
+
+    def log(self, text):
+        print(text)
+        self.textbox.insert(END, text + '\n')
+        self.textbox.see('end')
+
+    def cam_setting(self, cam, field):
+        '''A per-camera setting for either camera (the active camera's live in trackSettings).'''
+        if cam == trackSettings.activecamera:
+            return getattr(trackSettings, field)
+        return self.cameraprofiles[cam][field]
+
+    def set_cam_setting(self, cam, field, value):
+        if cam == trackSettings.activecamera:
+            setattr(trackSettings, field, value)
+        else:
+            self.cameraprofiles[cam][field] = value
+
+    def activate_camera(self, cam):
+        '''Make cam the tracking camera. The current target is dropped first: its picture
+        and pixel position mean nothing in the other camera. The click that called this
+        then picks the new target in that camera's viewer.'''
+        if cam == trackSettings.activecamera:
+            return
+        # Drop the target before touching any pixel-based setting, so the tracking
+        # threads coast instead of mixing one camera's pixels with the other's scale.
+        trackSettings.objectfollow = False
+        trackSettings.foundtarget = False
+        trackSettings.anchorroi = None
+        self.roibox = []
+        self.roiboxlast = []
+        self.imageroi = []
+        try:
+            self.trackimg.grid_remove()
+        except (AttributeError, TclError):
+            pass
+        old = trackSettings.activecamera
+        self.cameraprofiles[old] = self.capture_profile(self.cameraprofiles[old].get('calibrated', False))
+        self.apply_profile(self.cameraprofiles[cam])
+        trackSettings.activecamera = cam
+        self.activeCameraLabel.configure(text='Tracking: ' + self.CAMERA_NAMES[cam] + ' camera')
+        self.log('Tracking camera: ' + self.CAMERA_NAMES[cam] + '.')
+        if not self.cameraprofiles[cam].get('calibrated', False):
+            self.log('WARNING: ' + self.CAMERA_NAMES[cam] + ' camera has not been calibrated. Run Camera Calibration (with a target picked in its viewer) and Set Center Point in its viewer.')
+
+    def preprocess_frame(self, img, flip, rotate):
+        '''Resize to the processing size, then flip/rotate as set for that camera.'''
+        height, width = img.shape[:2]
+        if width > (trackSettings.screen_width*trackSettings.screenshrink):
+            shrinkfactor = (trackSettings.screen_width*trackSettings.screenshrink)/width
+            img = cv2.resize(img, (int(width * shrinkfactor), int(height * shrinkfactor)), interpolation = cv2.INTER_AREA)
+        elif height > (trackSettings.screen_height*trackSettings.screenshrink):
+            shrinkfactor = (trackSettings.screen_height*trackSettings.screenshrink)/height
+            img = cv2.resize(img, (int(width * shrinkfactor), int(height * shrinkfactor)), interpolation = cv2.INTER_AREA)
+        if flip == 'VerticalFlip':
+            img = cv2.flip(img, 0)
+        if flip == 'HorizontalFlip':
+            img = cv2.flip(img, 1)
+        if flip == 'VerticalHorizontalFlip':
+            img = cv2.flip(img, -1)
+        return imutils.rotate(img, rotate)
+
     def set_img_collect(self):
         if self.collect_images is False:
             self.collect_images = True
@@ -4510,15 +4665,44 @@ class buttons:
             self.textbox.insert(END, 'Starting Camera.\n')
             self.textbox.see('end')
             self.cap = cv2.VideoCapture(int(self.entryCam.get()))
-            self.displayimg = Label(self.topframe, bg="black")
+            self.cap2 = None
+            maincam = self.entryCam2.get().strip()
+            if maincam != '':
+                try:
+                    if int(maincam) == int(self.entryCam.get()):
+                        self.log('Main Camera Number is the same as Camera Number; ignoring it.')
+                    else:
+                        self.cap2 = cv2.VideoCapture(int(maincam))
+                        if self.cap2.isOpened():
+                            self.log('Main camera ' + maincam + ' opened.')
+                        else:
+                            self.log('Could not open main camera ' + maincam + '.')
+                except ValueError:
+                    self.log('Main Camera Number must be a number.')
+            # One viewer per camera: piggyback in column 0, main in column 1
+            # (the tracked-target preview goes in column 2).
+            if not hasattr(self, 'displayimgs'):
+                self.displayimgs = [Label(self.topframe, bg="black"), Label(self.topframe, bg="black")]
+                for cam, view in enumerate(self.displayimgs):
+                    view.bind("<MouseWheel>", self._on_mousewheel)
+                    view.bind("<Motion>", lambda event, cam=cam: self.mouse_position(event, cam))
+                    view.bind("<Button-1>", lambda event, cam=cam: self.left_click(event, cam))
+                    view.bind("<Button-3>", self.right_click)
+            self.displayimg = self.displayimgs[0]
             self.startButton.configure(text='Stop Camera')
             imagethread = threading.Thread(target=self.prepare_img_for_tkinter, daemon=True)
             imagethread.start()
         else:
             self.cap.release()
+            if self.cap2 is not None:
+                self.cap2.release()
+                self.cap2 = None
+            # The main camera is closed, so tracking goes back to the piggyback camera
+            if trackSettings.activecamera != 0:
+                self.activate_camera(0)
             self.collect_images = False
             self.startButton.configure(text='Start Camera')
-    
+
     def read_to_hash(self):
         self.resp = self.ser.read()
         self.resp = self.resp.decode("utf-8", errors="ignore")
@@ -4856,6 +5040,7 @@ class buttons:
                         self.textbox.insert(END, str('Image scale: '+str(self.imagescale)+' degrees per pixel.\n'))
                         self.textbox.see('end')
                 trackSettings.imagescale = self.imagescale            
+                self.mark_camera_calibrated()
             if trackSettings.telescopetype == 'Autostar':
                 self.LX200_az_degrees()
                 self.X1 = math.radians(self.respdegrees)
@@ -4903,6 +5088,7 @@ class buttons:
                     self.textbox.insert(END, str('Image scale: '+str(self.imagescale)+' degrees per pixel.\n'))
                     self.textbox.see('end')
                 trackSettings.imagescale = self.imagescale
+                self.mark_camera_calibrated()
             if trackSettings.telescopetype == 'LX200':
                 self.LX200_az_degrees()
                 self.X1 = math.radians(self.respdegrees)
@@ -4950,6 +5136,7 @@ class buttons:
                     self.textbox.insert(END, str('Image scale: '+str(self.imagescale)+' degrees per pixel.\n'))
                     self.textbox.see('end')
                 trackSettings.imagescale = self.imagescale
+                self.mark_camera_calibrated()
             trackSettings.calibratestart = False    
     
     def separation_between_coordinates(self):
@@ -5040,33 +5227,65 @@ class buttons:
             scale = min(scale, availw / imgw, availh / imgh)
         return max(0.1, scale)
 
-    def mouse_position(self, event):
-        # Convert from on-screen picture pixels to full image pixels.
-        # event.x/y are relative to the label's outer edge, so remove its border first
-        # (otherwise every click lands ~2 px right/below the cursor), then undo the
-        # display scale and round to the nearest image pixel. With displayscale 1.0
-        # this is the plain pixel under the cursor.
+    def mouse_position(self, event, cam=0):
+        # Convert from on-screen picture pixels in camera cam's viewer to that camera's
+        # full image pixels. event.x/y are relative to the label's outer edge, so remove
+        # its border first (otherwise every click lands ~2 px right/below the cursor),
+        # then undo the display scale and round to the nearest image pixel. With
+        # displayscale 1.0 this is the plain pixel under the cursor.
+        self.hovercam = cam
+        views = getattr(self, 'displayimgs', None)
+        view = views[cam] if views else getattr(self, 'displayimg', None)
         border = 0
         try:
-            border = int(self.displayimg.cget('borderwidth')) + int(self.displayimg.cget('highlightthickness'))
-        except (AttributeError, TclError, ValueError):
+            # cget returns a Tcl object here, so go through str() before int()
+            border = view.winfo_pixels(str(view.cget('borderwidth'))) + view.winfo_pixels(str(view.cget('highlightthickness')))
+        except (AttributeError, TclError, ValueError, TypeError):
             pass
         s = self.displayscale if self.displayscale > 0 else 1.0
         x = int(round((event.x - border) / s))
         y = int(round((event.y - border) / s))
         # Keep inside the image: a click on the border would otherwise index past the
         # edge (left_click reads self.img[y, x]) or wrap round with a negative index.
-        if hasattr(self, 'width') and hasattr(self, 'height'):
-            x = min(max(x, 0), self.width - 1)
-            y = min(max(y, 0), self.height - 1)
-        trackSettings.mousecoords = (x, y)
-    
-    def left_click(self, event):
-        if trackSettings.setcenter is True:
-            trackSettings.mainviewX = trackSettings.mousecoords[0]
-            trackSettings.mainviewY = trackSettings.mousecoords[1]
-            trackSettings.setcenter = False
+        sizes = getattr(self, 'viewsizes', None)
+        if sizes and sizes[cam]:
+            w, h = sizes[cam]
+        elif hasattr(self, 'width') and hasattr(self, 'height'):
+            w, h = self.width, self.height
         else:
+            w = h = None
+        if w:
+            x = min(max(x, 0), w - 1)
+            y = min(max(y, 0), h - 1)
+        trackSettings.mousecoords = (x, y)
+
+    def box_around(self, coords, width, height):
+        '''The tracking-box-sized square around coords, clipped to the image.'''
+        half = trackSettings.boxSize/2
+        box = []
+        for px, py in ((coords[0]-half, coords[1]-half), (coords[0]+half, coords[1]+half)):
+            box.append((int(min(max(px, 0), width)), int(min(max(py, 0), height))))
+        return box
+
+    def left_click(self, event, cam=0):
+        self.mouse_position(event, cam)
+        if trackSettings.setcenter is True:
+            # Centre point for the camera whose viewer was clicked
+            self.set_cam_setting(cam, 'mainviewX', trackSettings.mousecoords[0])
+            self.set_cam_setting(cam, 'mainviewY', trackSettings.mousecoords[1])
+            trackSettings.setcenter = False
+            self.log('Center point set for the ' + self.CAMERA_NAMES[cam] + ' camera.')
+        else:
+            frames = getattr(self, 'frames', None)
+            if not frames or frames[cam] is None:
+                self.log('No picture from the ' + self.CAMERA_NAMES[cam] + ' camera yet.')
+                return
+            # Clicking a target in the other viewer moves tracking to that camera
+            if cam != trackSettings.activecamera:
+                self.activate_camera(cam)
+            self.img = frames[cam].copy()
+            imgh, imgw = self.img.shape[:2]
+            self.mousebox = self.box_around(trackSettings.mousecoords, imgw, imgh)
             self.kfObj = KalmanFilter()
             self.predictedCoords = np.zeros((2, 1), np.float32)
             self.pretrack = True
@@ -5126,77 +5345,48 @@ class buttons:
     def prepare_img_for_tkinter(self):
         if self.collect_images is True:
             self.imgtk = []
-            self.img = []
-            ret, self.img = self.cap.read()
-            if ret is True:
-                self.height, self.width = self.img.shape[:2]
-                if self.width > (trackSettings.screen_width*trackSettings.screenshrink):
-                    shrinkfactor = (trackSettings.screen_width*trackSettings.screenshrink)/self.width
-                    self.width = int(self.width * shrinkfactor)
-                    self.height = int(self.height * shrinkfactor)
-                    self.img = cv2.resize(self.img, (self.width, self.height), interpolation = cv2.INTER_AREA)
-                elif self.height > (trackSettings.screen_height*trackSettings.screenshrink):
-                    shrinkfactor = (trackSettings.screen_height*trackSettings.screenshrink)/self.height
-                    self.width = int(self.width * shrinkfactor)
-                    self.height = int(self.height * shrinkfactor)
-                    self.img = cv2.resize(self.img, (self.width, self.height), interpolation = cv2.INTER_AREA)
-                if trackSettings.flip == 'VerticalFlip':
-                    self.img = cv2.flip(self.img, 0)
-                if trackSettings.flip == 'HorizontalFlip':
-                    self.img = cv2.flip(self.img, 1)
-                if trackSettings.flip == 'VerticalHorizontalFlip':
-                    self.img = cv2.flip(self.img, -1)
-                self.img = imutils.rotate(self.img, trackSettings.rotate)                        
+            # Read both cameras; each is resized and flipped/rotated with its own settings
+            self.frames = [None, None]
+            for cam, cap in enumerate((self.cap, self.cap2)):
+                if cap is None:
+                    continue
+                ret, frame = cap.read()
+                if ret is True:
+                    self.frames[cam] = self.preprocess_frame(frame, self.cam_setting(cam, 'flip'), self.cam_setting(cam, 'rotate'))
+            self.viewsizes = [None if f is None else (f.shape[1], f.shape[0]) for f in self.frames]
+            active = trackSettings.activecamera
+            if self.frames[active] is not None:
+                self.img = self.frames[active]
                 #remember current time of the frame
                 self.dnow = datetime.datetime.utcnow()
                 self.height, self.width = self.img.shape[:2]
                 self.datetimestring = str(self.dnow.strftime('%m%d%Y%H%M%S'))
-                self.displayimg.bind("<MouseWheel>", self._on_mousewheel)
-                self.displayimg.bind("<Motion>", self.mouse_position)
-                self.displayimg.bind("<Button-1>", self.left_click)
-                self.displayimg.bind("<Button-3>", self.right_click)
-                self.mousebox = [(int(trackSettings.mousecoords[0]-(trackSettings.boxSize/2)),int(trackSettings.mousecoords[1]-(trackSettings.boxSize/2))),
-                    (int(trackSettings.mousecoords[0]+(trackSettings.boxSize/2)),int(trackSettings.mousecoords[1]+(trackSettings.boxSize/2)))]
-                self.centerbox = [(int(trackSettings.mainviewX-5),int(trackSettings.mainviewY - 5)),
-                    (int(trackSettings.mainviewX+5),int(trackSettings.mainviewY+5))]
-                self.crosshairbox = [(int(trackSettings.crosshairX-6),int(trackSettings.crosshairY - 6)),
-                    (int(trackSettings.crosshairX+6),int(trackSettings.crosshairY+6))]
-#make sure mouse coordinates are within bounds
-                for idx, coord in enumerate(self.mousebox):
-                    if coord[0] < 0:
-                        x = 0
-                    elif coord[0] > self.width:
-                        x = self.width
-                    else:
-                        x = coord[0]
-                    if coord[1] < 0:
-                        y = 0
-                    elif coord[1] > self.height:
-                        y = self.height
-                    else:
-                        y = coord[1]
-                    self.mousebox[idx] = (x,y)
-                self.imgtk = self.img.copy()
-                cv2.rectangle(self.imgtk,self.mousebox[0],self.mousebox[1],(255,0,0),2)
-                cv2.rectangle(self.imgtk,self.centerbox[0],self.centerbox[1],(0,0,255),1)
-                cv2.circle(self.imgtk,(trackSettings.crosshairX,trackSettings.crosshairY),8,(255,0,255),1)
-                if trackSettings.objectfollow is True:
+            hovercam = getattr(self, 'hovercam', 0)
+            views = [None, None]
+            for cam, frame in enumerate(self.frames):
+                if frame is None:
+                    continue
+                frameh, framew = frame.shape[:2]
+                view = frame.copy()
+                # Hover box only in the viewer under the mouse
+                if cam == hovercam:
+                    mousebox = self.box_around(trackSettings.mousecoords, framew, frameh)
+                    cv2.rectangle(view, mousebox[0], mousebox[1], (255,0,0), 2)
+                # Each camera's own centre point and crosshair
+                mvx, mvy = int(self.cam_setting(cam, 'mainviewX')), int(self.cam_setting(cam, 'mainviewY'))
+                cv2.rectangle(view, (mvx-5, mvy-5), (mvx+5, mvy+5), (0,0,255), 1)
+                cv2.circle(view, (int(self.cam_setting(cam, 'crosshairX')), int(self.cam_setting(cam, 'crosshairY'))), 8, (255,0,255), 1)
+                if cam == active and trackSettings.objectfollow is True:
                     #trackSettings.minbright = self.entryBright.get()
                     self.roibox, self.imageroi = videotrak.get_x_y(self.img, self.roibox, self.imageroi)
                     #now check how much it's moved and calculate velocity.
                     self.xmotion = self.roibox[0][0] - self.roiboxlast[0][0]
                     self.ymotion = self.roibox[0][1] - self.roiboxlast[0][1]
-                    #self.timedelta = self.dnow - self.dlast
-                    #xpixelspersecond = self.xmotion/self.timedelta.total_seconds()
-                    #ypixelspersecond = self.ymotion/self.timedelta.total_seconds()
-                    #print(int(xpixelspersecond), ' pixels per second in X.', int(-1*ypixelspersecond), ' pixels per second in Y.', end='\r')
-                    
                     self.roiboxlast = self.roibox
-                    #self.dlast = self.dnow
                     if trackSettings.foundtarget is True:
-                        cv2.rectangle(self.imgtk,self.roibox[0],self.roibox[1],(0,255,0),2)
+                        cv2.rectangle(view,self.roibox[0],self.roibox[1],(0,255,0),2)
                     else:
-                        cv2.rectangle(self.imgtk,self.roibox[0],self.roibox[1],(0,255,255),2)
+                        cv2.rectangle(view,self.roibox[0],self.roibox[1],(0,255,255),2)
                     self.roiheight, self.roiwidth = self.imageroi.shape[:2]
                     self.targetX = self.roibox[0][0]+(self.roiwidth/2)
                     self.targetY = self.roibox[0][1]+(self.roiheight/2)
@@ -5205,36 +5395,52 @@ class buttons:
                     self.tracktkimg = ImageTk.PhotoImage(image=self.tracktkimg)
                     self.trackimg.config(image=self.tracktkimg)
                     self.trackimg.img = self.tracktkimg
-                    self.trackimg.grid(row = 0, column = 1)
-                if self.recordvideo.get() == 1:
-                    if trackSettings.previousrecord == 0:
-                        self.fourcc = cv2.VideoWriter_fourcc(*str('mp4v'))
-                        self.out = cv2.VideoWriter(str(self.datetimestring + '.mp4'),self.fourcc, 30, (self.width,self.height))
-                        self.out.write(self.imgtk)
-                        trackSettings.previousrecord = 1
-                    else:
-                        self.out.write(self.imgtk)
+                    self.trackimg.grid(row = 0, column = 2)
+                views[cam] = view
+            if views[active] is not None:
+                self.imgtk = views[active]
+            # Always record the piggyback viewer, whichever camera is tracking
+            recframe = views[0]
+            if self.recordvideo.get() == 1 and recframe is not None:
+                if trackSettings.previousrecord == 0:
+                    self.fourcc = cv2.VideoWriter_fourcc(*str('mp4v'))
+                    self.recordsize = (recframe.shape[1], recframe.shape[0])
+                    self.out = cv2.VideoWriter(str(getattr(self, 'datetimestring', 'recording') + '.mp4'),self.fourcc, 30, self.recordsize)
+                    self.out.write(recframe)
+                    trackSettings.previousrecord = 1
                 else:
-                    if trackSettings.previousrecord == 1:
-                        self.out.release()
-                        trackSettings.previousrecord = 0    
-                self.b,self.g,self.r = cv2.split(self.imgtk)
-                self.tkimg = cv2.merge((self.r,self.g,self.b))
-                # Shrink only what's shown so the buttons below stay on screen
-                self.displayscale = self.fit_display_scale(self.width, self.height)
+                    if (recframe.shape[1], recframe.shape[0]) != self.recordsize:
+                        recframe = cv2.resize(recframe, self.recordsize, interpolation = cv2.INTER_AREA)
+                    self.out.write(recframe)
+            elif self.recordvideo.get() != 1:
+                if trackSettings.previousrecord == 1:
+                    self.out.release()
+                    trackSettings.previousrecord = 0
+            # Show both viewers side by side at one scale that fits above the buttons
+            shown = [v for v in views if v is not None]
+            if shown:
+                totalw = sum(v.shape[1] for v in shown)
+                maxh = max(v.shape[0] for v in shown)
+                self.displayscale = self.fit_display_scale(totalw, maxh)
+            for cam, view in enumerate(views):
+                label = self.displayimgs[cam]
+                if view is None:
+                    if cam == 1:
+                        label.grid_remove()   # no main camera: piggyback viewer only
+                    continue
+                tkimg = cv2.cvtColor(view, cv2.COLOR_BGR2RGB)
                 if self.displayscale < 1.0:
-                    self.tkimg = cv2.resize(self.tkimg, (max(1, int(self.width*self.displayscale)), max(1, int(self.height*self.displayscale))), interpolation = cv2.INTER_AREA)
-                self.tkimg = PILImage.fromarray(self.tkimg)
-                self.tkimg = ImageTk.PhotoImage(image=self.tkimg)
-                self.displayimg.config(image=self.tkimg)
-                self.displayimg.img = self.tkimg
-                self.displayimg.grid(row = 0, column = 0)
+                    tkimg = cv2.resize(tkimg, (max(1, int(view.shape[1]*self.displayscale)), max(1, int(view.shape[0]*self.displayscale))), interpolation = cv2.INTER_AREA)
+                tkimg = ImageTk.PhotoImage(image=PILImage.fromarray(tkimg))
+                label.config(image=tkimg)
+                label.img = tkimg
+                label.grid(row = 0, column = cam)
             self._after_id = root.after(10, self.prepare_img_for_tkinter)
         else:
             print('Stopping Camera.')
             self.textbox.insert(END, str('Stopping Camera.\n'))
             self.textbox.see('end')
-        
+
 After = None
 root = Tk()
 b = buttons(root)
